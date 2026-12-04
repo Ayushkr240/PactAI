@@ -65,6 +65,21 @@ def init_db():
             ON messages(chat_id)
         """)
 
+        # Chat documents table
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS chat_documents (
+                id TEXT PRIMARY KEY,
+                chat_id TEXT NOT NULL UNIQUE,
+                filename TEXT NOT NULL,
+                file_path TEXT NOT NULL,
+                vectorstore_path TEXT NOT NULL,
+                uploaded_at TEXT NOT NULL,
+
+                FOREIGN KEY (chat_id)
+                    REFERENCES chats(id)
+                    ON DELETE CASCADE
+            )
+        """)
 
 # ==========================================
 # CHAT OPERATIONS
@@ -203,6 +218,99 @@ def get_chat_messages(chat_id):
 
     return [dict(message) for message in messages]
 
+
+# ==========================================
+# CHAT DOCUMENT OPERATIONS
+# ==========================================
+
+def save_chat_document(
+    chat_id,
+    filename,
+    file_path,
+    vectorstore_path
+):
+    """Save or replace the PDF associated with a chat."""
+
+    document_id = str(uuid.uuid4())
+    timestamp = get_timestamp()
+
+    with get_connection() as conn:
+
+        # Verify chat exists
+        chat = conn.execute("""
+            SELECT id
+            FROM chats
+            WHERE id = ?
+        """, (chat_id,)).fetchone()
+
+        if not chat:
+            raise ValueError(
+                f"Chat with ID {chat_id} does not exist."
+            )
+
+        # Insert or replace document association
+        conn.execute("""
+            INSERT INTO chat_documents (
+                id,
+                chat_id,
+                filename,
+                file_path,
+                vectorstore_path,
+                uploaded_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?)
+
+            ON CONFLICT(chat_id)
+            DO UPDATE SET
+                id = excluded.id,
+                filename = excluded.filename,
+                file_path = excluded.file_path,
+                vectorstore_path = excluded.vectorstore_path,
+                uploaded_at = excluded.uploaded_at
+        """, (
+            document_id,
+            chat_id,
+            filename,
+            file_path,
+            vectorstore_path,
+            timestamp
+        ))
+
+        # Update chat activity
+        conn.execute("""
+            UPDATE chats
+            SET updated_at = ?
+            WHERE id = ?
+        """, (timestamp, chat_id))
+
+    return document_id
+
+
+def get_chat_document(chat_id):
+    """Get the PDF associated with a specific chat."""
+
+    with get_connection() as conn:
+
+        document = conn.execute("""
+            SELECT *
+            FROM chat_documents
+            WHERE chat_id = ?
+        """, (chat_id,)).fetchone()
+
+    return dict(document) if document else None
+
+
+def remove_chat_document(chat_id):
+    """Remove the document association from a specific chat."""
+
+    with get_connection() as conn:
+
+        cursor = conn.execute("""
+            DELETE FROM chat_documents
+            WHERE chat_id = ?
+        """, (chat_id,))
+
+    return cursor.rowcount > 0
 
 # ==========================================
 # INITIALIZE ON IMPORT

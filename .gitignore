@@ -27,3 +27,11 @@ Thumbs.db
 notes.docx
 
 ss/
+uploaded_pdfs/
+vectorstores/
+resources/
+
+target.txt
+
+memory.md
+*.pdf

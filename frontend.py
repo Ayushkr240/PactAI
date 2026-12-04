@@ -1,7 +1,11 @@
-
 import streamlit as st
 import database
+import uuid
+from pathlib import Path
+
 from backend import get_response, generate_chat_title
+from rag.loader import load_and_split_pdf
+from rag.embeddings import create_vector_store
 
 
 # ==========================================
@@ -9,8 +13,8 @@ from backend import get_response, generate_chat_title
 # ==========================================
 
 st.set_page_config(
-    page_title="Memory Chat",
-    page_icon="💬",
+    page_title="PactAI",
+    page_icon="🔖",
     layout="wide",
     initial_sidebar_state="expanded"
 )
@@ -134,6 +138,74 @@ def normalize_response(response):
     # Fallback for other response types
     return str(response)
 
+def process_uploaded_pdf(uploaded_file, chat_id):
+    """
+    Process an uploaded PDF, create a unique FAISS vector store,
+    and associate it with the current chat.
+    """
+
+    # Generate a unique ID for this document
+    document_id = str(uuid.uuid4())
+
+    # --------------------------------------
+    # 1. Create unique directories
+    # --------------------------------------
+
+    pdf_directory = Path("uploaded_pdfs") / chat_id
+    vectorstore_directory = Path("vectorstores") / chat_id / document_id
+
+    pdf_directory.mkdir(parents=True, exist_ok=True)
+    vectorstore_directory.mkdir(parents=True, exist_ok=True)
+
+    # --------------------------------------
+    # 2. Save uploaded PDF
+    # --------------------------------------
+
+    pdf_path = pdf_directory / f"{document_id}_{uploaded_file.name}"
+
+    with open(pdf_path, "wb") as file:
+        file.write(uploaded_file.getvalue())
+
+    # --------------------------------------
+    # 3. Extract and split PDF
+    # --------------------------------------
+
+    chunks = load_and_split_pdf(str(pdf_path))
+
+    if not chunks:
+        raise ValueError("No readable text found in the uploaded PDF.")
+
+    # --------------------------------------
+    # 4. Create FAISS vector store
+    # --------------------------------------
+
+    create_vector_store(
+        chunks,
+        save_path=str(vectorstore_directory)
+    )
+
+    # --------------------------------------
+    # 5. Save association in SQLite
+    # --------------------------------------
+
+    database.save_chat_document(
+        chat_id=chat_id,
+        filename=uploaded_file.name,
+        file_path=str(pdf_path),
+        vectorstore_path=str(vectorstore_directory)
+    )
+
+    # --------------------------------------
+    # 6. Return processing details
+    # --------------------------------------
+
+    return {
+        "document_id": document_id,
+        "filename": uploaded_file.name,
+        "file_path": str(pdf_path),
+        "vectorstore_path": str(vectorstore_directory),
+        "chunks_count": len(chunks)
+    }
 
 # ==========================================
 # 5. SIDEBAR
@@ -141,7 +213,7 @@ def normalize_response(response):
 
 with st.sidebar:
 
-    st.markdown("## 💬 Memory Chat")
+    st.markdown("## 🔖 PactAI")
 
     # New Chat Button
     if st.button(
@@ -296,7 +368,7 @@ with st.sidebar:
 # 6. MAIN CHAT AREA
 # ==========================================
 
-st.title("Memory Chat")
+# st.title("r Chat")
 
 
 # ==========================================
@@ -338,9 +410,12 @@ if chat_messages:
 # ==========================================
 
 user_input = st.chat_input(
-    "Message Memory Chat..."
+    "Message PactAI...",
+    accept_file=True,
+    file_type=["pdf"],
+    max_upload_size=20,
+    key="chat_input"
 )
-
 
 # ==========================================
 # 10. PROCESS USER MESSAGE
@@ -348,7 +423,17 @@ user_input = st.chat_input(
 
 if user_input:
 
-    # Create a chat if no chat is active
+    # --------------------------------------
+    # 1. Extract text and uploaded file
+    # --------------------------------------
+
+    message_text = user_input.text
+    uploaded_files = user_input.files
+
+    # --------------------------------------
+    # 2. Create a chat if none is active
+    # --------------------------------------
+
     if not st.session_state.active_chat_id:
 
         active_chat_id = database.create_chat()
@@ -359,63 +444,111 @@ if user_input:
 
         active_chat_id = st.session_state.active_chat_id
 
+    # --------------------------------------
+    # 3. Process uploaded PDF
+    # --------------------------------------
 
-    # Save user message
-    database.save_message(
-        active_chat_id,
-        "user",
-        user_input
-    )
+    if uploaded_files:
 
+        for uploaded_file in uploaded_files:
 
-    # Generate a summarized title using Groq for the first message
-    current_chat = database.get_chat(active_chat_id)
+            try:
 
-    if current_chat and current_chat["title"] == "New Chat":
-        try:
-            title = generate_chat_title(user_input)
-            database.rename_chat(active_chat_id, title)
-        except Exception as e:
-            st.warning(f"Title generation failed: {e}")
+                with st.spinner(f"Processing {uploaded_file.name}..."):
 
+                    result = process_uploaded_pdf(
+                        uploaded_file=uploaded_file,
+                        chat_id=active_chat_id
+                    )
 
-        # Retrieve complete conversation history
+                st.success(
+                    f"📄 {result['filename']} processed successfully! "
+                    f"{result['chunks_count']} chunks created."
+                )
+
+            except Exception as e:
+
+                st.error(
+                    f"Failed to process {uploaded_file.name}: {e}"
+                )
+
+                st.exception(e)
+
+    # --------------------------------------
+    # 4. Process text message
+    # --------------------------------------
+
+    if message_text and message_text.strip():
+
+        # Save user message
+        database.save_message(
+            active_chat_id,
+            "user",
+            message_text
+        )
+
+        # ----------------------------------
+        # Generate chat title
+        # ----------------------------------
+
+        current_chat = database.get_chat(active_chat_id)
+
+        if current_chat and current_chat["title"] == "New Chat":
+
+            try:
+
+                title = generate_chat_title(message_text)
+
+                database.rename_chat(
+                    active_chat_id,
+                    title
+                )
+
+            except Exception as e:
+
+                st.warning(f"Title generation failed: {e}")
+
+        # ----------------------------------
+        # Retrieve conversation history
+        # ----------------------------------
+
         history = database.get_chat_messages(
             active_chat_id
         )
 
+        # ----------------------------------
+        # Generate AI response
+        # ----------------------------------
 
-    # Generate AI response
-    try:
+        try:
 
-        with st.chat_message("assistant"):
+            with st.chat_message("assistant"):
 
-            with st.spinner("Memory Chat is thinking..."):
+                with st.spinner("PactAI is thinking..."):
 
-                raw_response = get_response(history)
+                    raw_response = get_response(
+                        history,
+                        active_chat_id
+                    )
 
-                # Convert response to plain text
-                response = normalize_response(raw_response)
+                    response = normalize_response(
+                        raw_response
+                    )
 
+                # Save AI response
+                database.save_message(
+                    active_chat_id,
+                    "assistant",
+                    response
+                )
 
-            # Save AI response to SQLite
-            database.save_message(
-                active_chat_id,
-                "assistant",
-                response
-            )
+                # Display response
+                st.markdown(response)
 
-            # Display response
-            st.markdown(response)
+            st.rerun()
 
+        except Exception as e:
 
-        # Refresh after successful response
-        st.rerun()
+            st.error(f"Response generation failed: {e}")
 
-
-    except Exception as e:
-
-        # Keep error visible instead of immediately rerunning
-        st.error(f"Response generation failed: {e}")
-
-        st.exception(e)
+            st.exception(e)
