@@ -30,8 +30,10 @@ ss/
 uploaded_pdfs/
 vectorstores/
 resources/
-
+EVALS/
 target.txt
 
+rebuild.py
+inspect_db.py
 memory.md
 *.pdf
