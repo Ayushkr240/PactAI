@@ -6,14 +6,22 @@ from langchain_community.document_loaders import PyPDFLoader
 from langgraph.graph import StateGraph, START, END
 from langgraph.graph.message import MessagesState
 
-from langchain_core.messages import HumanMessage, AIMessage, SystemMessage
+from langchain_core.messages import HumanMessage, AIMessage
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_groq import ChatGroq
 from dotenv import load_dotenv
 
-from database import get_all_contracts
-from rag.retriever import retrieve_from_contract_library
+from database import get_all_contracts, get_contract
+from rag.retriever import (
+    retrieve_from_contract_library,
+    SIMILARITY_SCORE_THRESHOLD,
+)
 from rag.prompts import build_prompt
+from rag.classifier import (
+    classify_query,
+    select_relevant_contracts,
+    determine_top_k,
+)
 
 load_dotenv()
 
@@ -24,6 +32,12 @@ load_dotenv()
 
 class ChatState(MessagesState):
     chat_id: str | None
+
+    query_type: str | None
+    selected_contract_ids: list[str] | None
+    dynamic_k_per_contract: int | None
+    retrieved_documents: list | None
+    rag_prompt: str | None
 
 
 # ==========================================
@@ -64,7 +78,6 @@ User message: {user_message}
     response = title_llm.invoke(prompt)
     title = response.content
 
-    # Handle list-based response formats.
     if isinstance(title, list):
         title = "".join(
             block.get("text", "")
@@ -76,183 +89,237 @@ User message: {user_message}
 
 
 # ==========================================
-# 4. FORMAT RETRIEVED DOCUMENTS
+# 4. ROUTED GRAPH NODES
 # ==========================================
 
-def format_documents(documents):
+MAX_TOTAL_CHUNKS = 6
 
-    if not documents:
-        return "No relevant document context was retrieved."
-
-    formatted_chunks = []
-
-    for doc in documents:
-
-        source = (
-            doc.metadata.get("contract_filename")
-            or doc.metadata.get("source")
-            or "Unknown source"
-        )
-
-        # Display only the filename instead of the complete path.
-        source_name = Path(str(source)).name if source else "Unknown source"
-
-        page = doc.metadata.get(
-            "page_label",
-            doc.metadata.get("page", "Unknown")
-        )
-
-        chunk_text = doc.page_content
-        score = doc.metadata.get("retrieval_score")
-
-        score_line = (
-            f"\nRelevance score: {score:.3f}"
-            if isinstance(score, (int, float))
-            else ""
-        )
-
-        formatted_chunk = f"""
-Source contract: {source_name}
-Page: {page}{score_line}
-
-Content:
-{chunk_text}
-"""
-
-        formatted_chunks.append(formatted_chunk.strip())
-
-    return "\n\n------------------------------\n\n".join(
-        formatted_chunks
-    )
+MISC_RESPONSE_TEXT = (
+    "Your question is miscellaneous and does not appear to be related "
+    "to your contracts."
+)
 
 
-# ==========================================
-# 5. DEFINE CHATBOT NODE
-# ==========================================
-
-def chatbot(state: ChatState):
-    """Generate a response using normal chat or global Contract Library RAG."""
-
+def classify_query_node(state: ChatState):
+    """Classify the latest user message as general / contract / none."""
     messages = state["messages"]
-
-    # ==========================================
-    # NORMAL CHAT MODE
-    # ==========================================
-
     if not messages:
-        return {"messages": []}
+        return {"query_type": "none"}
 
-    contracts = get_all_contracts(status="ready")
+    latest = messages[-1].content
+    if not isinstance(latest, str):
+        latest = str(latest)
 
-    # If the Contract Library is empty, continue with normal chat.
-    if not contracts:
-        response = llm.invoke(messages)
-        return {"messages": [response]}
+    result = classify_query(latest)
+    return {"query_type": result.query_type}
 
-    # ==========================================
-    # GLOBAL CONTRACT LIBRARY RAG MODE
-    # ==========================================
 
-    latest_message = messages[-1]
-    question = latest_message.content
-
-    # Handle text-only questions. The current application sends text messages.
-    if not isinstance(question, str):
-        question = str(question)
-
-    documents = retrieve_from_contract_library(
-        query=question,
-        contracts=contracts,
-        k_per_contract=4,
-        max_total=12,
-    )
-
-    context = format_documents(documents)
-
-    # ==========================================
-    # BUILD RAG PROMPT
-    # ==========================================
-
-    # Convert previous messages into the expected history format
-    history = []
-
-    for message in messages[:-1]:
-        if isinstance(message, HumanMessage):
-            history.append({
-                "role": "user",
-                "content": message.content
-            })
-
-        elif isinstance(message, AIMessage):
-            history.append({
-                "role": "assistant",
-                "content": message.content
-            })
-
-    # Build prompt using retrieved contract documents
-    prompt = build_prompt(
-        question=question,
-        documents=documents,
-        history=history
-    )
-
-    # Generate response
-    response = llm.invoke([
-        HumanMessage(content=prompt)
-    ])
-
+def normal_llm_node(state: ChatState):
+    """Plain Gemini chat for 'general' (non-contract) questions."""
+    response = llm.invoke(state["messages"])
     return {"messages": [response]}
 
+
+def misc_response_node(state: ChatState):
+    """Fixed response for 'none' (chit-chat / unrelated) messages."""
+    return {"messages": [AIMessage(content=MISC_RESPONSE_TEXT)]}
+
+
+def identify_contracts_node(state: ChatState):
+    """
+    Ask Gemini which ready contracts are relevant.
+
+    Empty list means 'use all ready contracts' (handled in select_indexes_node).
+    """
+    messages = state["messages"]
+    if not messages:
+        return {"selected_contract_ids": []}
+
+    latest = messages[-1].content
+    if not isinstance(latest, str):
+        latest = str(latest)
+
+    contracts = get_all_contracts(status="ready")
+    selection = select_relevant_contracts(latest, contracts)
+    return {"selected_contract_ids": selection.contract_ids}
+
+
+def select_indexes_node(state: ChatState):
+    """
+    Resolve selected contract IDs to contract records with existing indexes.
+
+    Empty selection → all ready contracts.
+    Contracts with missing vectorstore paths are dropped.
+    """
+    selected_ids = state.get("selected_contract_ids") or []
+
+    if selected_ids:
+        contracts = []
+        for cid in selected_ids:
+            record = get_contract(cid)
+            if record and record.get("status") == "ready":
+                contracts.append(record)
+        if not contracts:
+            contracts = get_all_contracts(status="ready")
+    else:
+        contracts = get_all_contracts(status="ready")
+
+    valid = []
+    for c in contracts:
+        path = c.get("vectorstore_path")
+        if path and Path(path).is_dir():
+            valid.append(c)
+        else:
+            print(
+                f"[select_indexes] Skipping {c.get('filename')}: "
+                f"missing vectorstore path {path}"
+            )
+
+    return {"selected_contract_ids": [c["id"] for c in valid]}
+
+
+def determine_top_k_node(state: ChatState):
+    """Ask Gemini for per-contract k, clamped to [2, 5]."""
+    messages = state["messages"]
+    if not messages:
+        return {"dynamic_k_per_contract": 3}
+
+    latest = messages[-1].content
+    if not isinstance(latest, str):
+        latest = str(latest)
+
+    count = len(state.get("selected_contract_ids") or [])
+    decision = determine_top_k(latest, count)
+    return {"dynamic_k_per_contract": decision.k_per_contract}
+
+
+def retrieve_and_filter_node(state: ChatState):
+    """Retrieve from selected contracts, apply threshold, cap at MAX_TOTAL_CHUNKS."""
+    messages = state["messages"]
+    if not messages:
+        return {"retrieved_documents": []}
+
+    latest = messages[-1].content
+    if not isinstance(latest, str):
+        latest = str(latest)
+
+    selected_ids = state.get("selected_contract_ids") or []
+    contracts = [get_contract(cid) for cid in selected_ids]
+    contracts = [c for c in contracts if c]
+
+    k = state.get("dynamic_k_per_contract") or 3
+
+    docs = retrieve_from_contract_library(
+        query=latest,
+        contracts=contracts,
+        k_per_contract=k,
+        max_total=MAX_TOTAL_CHUNKS,
+        score_threshold=SIMILARITY_SCORE_THRESHOLD,
+    )
+
+    return {"retrieved_documents": docs}
+
+
+def build_rag_prompt_node(state: ChatState):
+    """Build the RAG prompt from retrieved documents and prior history."""
+    messages = state["messages"]
+    if not messages:
+        return {"rag_prompt": ""}
+
+    latest = messages[-1].content
+    if not isinstance(latest, str):
+        latest = str(latest)
+
+    documents = state.get("retrieved_documents") or []
+
+    history = []
+    for message in messages[:-1]:
+        if isinstance(message, HumanMessage):
+            history.append({"role": "user", "content": message.content})
+        elif isinstance(message, AIMessage):
+            history.append({"role": "assistant", "content": message.content})
+
+    prompt = build_prompt(
+        question=latest,
+        documents=documents,
+        history=history,
+    )
+    return {"rag_prompt": prompt}
+
+
+def generate_answer_node(state: ChatState):
+    """Invoke Gemini with the built RAG prompt and return the answer."""
+    prompt = state.get("rag_prompt") or ""
+    response = llm.invoke([HumanMessage(content=prompt)])
+    return {"messages": [response]}
+
+
 # ==========================================
-# 6. BUILD LANGGRAPH
+# 5. BUILD LANGGRAPH
 # ==========================================
 
 def build_graph():
-
-    """Build and compile the chatbot graph."""
-
+    """Build and compile the routed chatbot graph."""
     graph = StateGraph(ChatState)
 
-    graph.add_node("chatbot", chatbot)
-    graph.add_edge(START, "chatbot")
-    graph.add_edge("chatbot", END)
+    graph.add_node("classify_query", classify_query_node)
+    graph.add_node("normal_llm", normal_llm_node)
+    graph.add_node("misc_response", misc_response_node)
+    graph.add_node("identify_contracts", identify_contracts_node)
+    graph.add_node("select_indexes", select_indexes_node)
+    graph.add_node("determine_top_k", determine_top_k_node)
+    graph.add_node("retrieve_and_filter", retrieve_and_filter_node)
+    graph.add_node("build_rag_prompt", build_rag_prompt_node)
+    graph.add_node("generate_answer", generate_answer_node)
+
+    graph.add_edge(START, "classify_query")
+
+    graph.add_conditional_edges(
+        "classify_query",
+        lambda state: state.get("query_type") or "contract",
+        {
+            "general": "normal_llm",
+            "none": "misc_response",
+            "contract": "identify_contracts",
+        },
+    )
+
+    graph.add_edge("normal_llm", END)
+    graph.add_edge("misc_response", END)
+
+    graph.add_edge("identify_contracts", "select_indexes")
+    graph.add_edge("select_indexes", "determine_top_k")
+    graph.add_edge("determine_top_k", "retrieve_and_filter")
+    graph.add_edge("retrieve_and_filter", "build_rag_prompt")
+    graph.add_edge("build_rag_prompt", "generate_answer")
+    graph.add_edge("generate_answer", END)
 
     return graph.compile()
 
 
 # ==========================================
-# 7. COMPILE GRAPH
+# 6. COMPILE GRAPH
 # ==========================================
 
 chatbot_graph = build_graph()
 
 
 # ==========================================
-# 8. RESPONSE FUNCTION
+# 7. RESPONSE FUNCTION
 # ==========================================
 
 def get_response(chat_history, chat_id=None):
     """
     Accept conversation history and an optional chat ID,
     invoke LangGraph, and return the latest AI response.
-
-    chat_id remains in the function signature for frontend compatibility.
-    Retrieval is now global and does not depend on chat ownership.
     """
-
     messages = []
 
     for message in chat_history:
-
         if message["role"] == "user":
-            messages.append(
-                HumanMessage(content=message["content"])
-            )
-
+            messages.append(HumanMessage(content=message["content"]))
         elif message["role"] == "assistant":
-            messages.append(
-                AIMessage(content=message["content"])
-            )
+            messages.append(AIMessage(content=message["content"]))
 
     result = chatbot_graph.invoke({
         "messages": messages,
@@ -264,7 +331,7 @@ def get_response(chat_history, chat_id=None):
 
 
 # ==========================================
-# 9. AUTOMATIC CONTRACT METADATA EXTRACTION
+# 8. AUTOMATIC CONTRACT METADATA EXTRACTION
 # ==========================================
 
 def extract_contract_details(pdf_path):
@@ -277,19 +344,17 @@ def extract_contract_details(pdf_path):
     for index, page in enumerate(pages, start=1):
         content = (page.page_content or "").strip()
         if content:
-            page_text.append(f"PAGE {index}:\\n{content}")
+            page_text.append(f"PAGE {index}:\n{content}")
 
-    contract_text = "\\n\\n".join(page_text)
+    contract_text = "\n\n".join(page_text)
     if not contract_text.strip():
         raise ValueError("No readable text could be extracted from this contract PDF.")
 
-    # Keep the prompt bounded while retaining the beginning and end, where
-    # dates, schedules, and signature/payment clauses commonly appear.
     max_chars = 90000
     if len(contract_text) > max_chars:
         contract_text = (
             contract_text[:65000]
-            + "\\n\\n[Middle portion omitted due to context limit]\\n\\n"
+            + "\n\n[Middle portion omitted due to context limit]\n\n"
             + contract_text[-25000:]
         )
 
