@@ -353,12 +353,47 @@ def update_contract_metadata(
 
 
 def delete_contract(contract_id):
-    """Delete a contract record and its payment rows; does not delete disk files."""
+    """Delete a contract record, its payment rows, and its central storage files."""
+    contract = get_contract(contract_id)
+    if not contract:
+        return False
+
+    # Only delete central-library files (never touch unrelated files)
+    file_path = contract.get("file_path")
+    vectorstore_path = contract.get("vectorstore_path")
+
     with get_connection() as conn:
         cursor = conn.execute(
             "DELETE FROM contracts WHERE id = ?", (contract_id,)
         )
-    return cursor.rowcount > 0
+    deleted = cursor.rowcount > 0
+
+    if deleted:
+        import shutil
+        # Remove PDF file + parent hash directory if under contract_library/contracts
+        if file_path:
+            p = Path(file_path)
+            if p.exists() and "contract_library" in p.parts:
+                try:
+                    # Delete the file's hash folder so no orphan remains
+                    parent = p.parent
+                    if parent.name and parent.parent.name == "contracts":
+                        shutil.rmtree(parent, ignore_errors=True)
+                    else:
+                        p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+        # Remove FAISS index directory if under contract_library/vectorstores
+        if vectorstore_path:
+            v = Path(vectorstore_path)
+            if v.exists() and "contract_library" in v.parts:
+                try:
+                    shutil.rmtree(v, ignore_errors=True)
+                except OSError:
+                    pass
+
+    return deleted
 
 
 # ==========================================
@@ -501,6 +536,7 @@ def get_new_contract_count(days=7):
         row = conn.execute("""
             SELECT COUNT(*) AS total FROM contracts
             WHERE uploaded_at >= ?
+              AND NOT (status = 'failed' AND file_hash IS NULL)
         """, (cutoff,)).fetchone()
     return row["total"]
 

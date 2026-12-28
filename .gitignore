@@ -1,4 +1,3 @@
-
 # Environment variables and secrets
 .env
 .env.*
@@ -17,13 +16,13 @@ chat.db
 *.sqlite
 *.sqlite3
 
-# IDE files
+# IDE / OS
 .vscode/
 .idea/
-
-# OS files
 .DS_Store
 Thumbs.db
+
+# Local-only / generated artifacts
 notes.docx
 contract_library/
 ss/
@@ -32,8 +31,16 @@ vectorstores/
 resources/
 EVALS/
 target.txt
-
 rebuild.py
 inspect_db.py
-memory.md
+*.bak
+
+# Contract PDFs (privacy)
 *.pdf
+
+# Frontend safety net
+frontend-react/node_modules/
+frontend-react/dist/
+frontend-react/.env.local
+
+memory.md
