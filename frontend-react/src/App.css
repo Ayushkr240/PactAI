@@ -1243,3 +1243,12 @@ body,
 .contract-row:hover td:first-child {
   color: #c4b5fd;
 }
+
+.contract-name-cell {
+  transition: color 0.15s ease, text-shadow 0.15s ease;
+}
+
+.contract-name-cell:hover {
+  color: #c4b5fd;
+  text-shadow: 0 0 10px rgba(139, 92, 246, 0.65);
+}

@@ -2,8 +2,8 @@
 retriever.py
 
 Responsibilities:
-1. Load an existing FAISS vector store.
-2. Retrieve relevant chunks from one store or the entire Contract Library.
+1. Load a Pinecone vector store namespace.
+2. Retrieve relevant chunks from one namespace or the entire Contract Library.
 3. Rank cross-contract results using relevance scores from the same embedding model.
 4. Apply an absolute similarity score threshold when requested.
 
@@ -14,9 +14,7 @@ This module does NOT:
 - Interact with the LLM
 """
 
-from pathlib import Path
-
-from rag.embeddings import load_vector_store, VECTORSTORE_DIR
+from rag.embeddings import load_vector_store
 from database import get_all_contracts
 
 
@@ -24,30 +22,36 @@ from database import get_all_contracts
 # CONFIGURATION
 # ==========================================================
 
-DEFAULT_VECTORSTORE_PATH = "vectorstores/test_contract"
 DEFAULT_TOP_K = 4
 DEFAULT_PER_CONTRACT_K = 4
 DEFAULT_GLOBAL_TOP_K = 12
 
-# Absolute relevance-score cutoff. LangChain's relevance scores are in [0, 1]
-# for FAISS with cosine/normalized embeddings (higher = more relevant).
-SIMILARITY_SCORE_THRESHOLD = 0.5
+# Absolute relevance-score cutoff.
+# Pinecone cosine similarity (0-1, higher = better).
+# Calibrated 29 Dec 2026: relevant ~0.82, irrelevant ~0.76.
+SIMILARITY_SCORE_THRESHOLD = 0.78
 
 
 # ==========================================================
 # LOAD VECTOR STORE
 # ==========================================================
 
-def get_vector_store(vectorstore_path: str = DEFAULT_VECTORSTORE_PATH):
-    """Load a saved FAISS vector store."""
-    vectorstore_path = Path(vectorstore_path)
-
-    if not vectorstore_path.exists():
-        raise FileNotFoundError(
-            f"Vector store not found: {vectorstore_path}"
+def get_vector_store_for_contract(contract):
+    """Load the Pinecone vector store namespace for a contract record."""
+    namespace = contract.get("vectorstore_path") or contract.get("file_hash")
+    if not namespace:
+        raise ValueError(
+            f"Contract {contract.get('filename') or contract.get('id')} "
+            "has no Pinecone namespace (vectorstore_path / file_hash)."
         )
+    return load_vector_store(namespace)
 
-    return load_vector_store(vectorstore_path)
+
+def get_vector_store(namespace: str):
+    """Load a Pinecone vector store by namespace."""
+    if not namespace:
+        raise ValueError("Namespace cannot be empty.")
+    return load_vector_store(namespace)
 
 
 # ==========================================================
@@ -59,7 +63,7 @@ def retrieve_documents(
     vector_store=None,
     k: int = DEFAULT_TOP_K,
 ):
-    """Retrieve the most relevant chunks from one FAISS vector store."""
+    """Retrieve the most relevant chunks from one vector store."""
     if not query or not query.strip():
         raise ValueError("Query cannot be empty.")
 
@@ -67,7 +71,7 @@ def retrieve_documents(
         raise ValueError("k must be greater than zero.")
 
     if vector_store is None:
-        vector_store = get_vector_store()
+        raise ValueError("vector_store is required.")
 
     return vector_store.similarity_search(query=query, k=k)
 
@@ -77,7 +81,7 @@ def retrieve_with_scores(
     vector_store=None,
     k: int = DEFAULT_TOP_K,
 ):
-    """Retrieve chunks and their FAISS relevance scores from one store."""
+    """Retrieve chunks and their relevance scores from one vector store."""
     if not query or not query.strip():
         raise ValueError("Query cannot be empty.")
 
@@ -85,7 +89,7 @@ def retrieve_with_scores(
         raise ValueError("k must be greater than zero.")
 
     if vector_store is None:
-        vector_store = get_vector_store()
+        raise ValueError("vector_store is required.")
 
     return vector_store.similarity_search_with_relevance_scores(
         query=query,
@@ -105,17 +109,11 @@ def retrieve_from_contract_library(
     score_threshold: float | None = None,
 ):
     """
-    Search every selected contract index and return the globally best chunks.
+    Search every selected contract's Pinecone namespace and return the
+    globally best chunks.
 
-    Each contract is searched independently. Relevance scores are used for
-    ranking because every index uses the same Gemini embedding model and
-    LangChain relevance-score interface.
-
-    If score_threshold is provided, chunks whose relevance score is below the
-    threshold are discarded before ranking and slicing to max_total.
-
-    Returned documents retain their original metadata and additionally
-    contain contract_id, contract_filename, and retrieval_score.
+    Each contract is searched independently via its own namespace.
+    Relevance scores (cosine similarity) are used for ranking.
     """
     if not query or not query.strip():
         raise ValueError("Query cannot be empty.")
@@ -133,16 +131,16 @@ def retrieve_from_contract_library(
     failed_indexes = []
 
     for contract in contracts:
-        vectorstore_path = contract.get("vectorstore_path")
+        namespace = contract.get("vectorstore_path") or contract.get("file_hash")
         filename = contract.get("filename") or "Unknown contract"
         contract_id = contract.get("id")
 
-        if not vectorstore_path:
-            failed_indexes.append(f"{filename}: missing vectorstore path")
+        if not namespace:
+            failed_indexes.append(f"{filename}: missing Pinecone namespace")
             continue
 
         try:
-            vector_store = get_vector_store(vectorstore_path)
+            vector_store = get_vector_store(namespace)
 
             results = vector_store.similarity_search_with_relevance_scores(
                 query=query,
@@ -156,13 +154,10 @@ def retrieve_from_contract_library(
                 if score_threshold is not None and score_value < score_threshold:
                     continue
 
-                # Preserve existing loader metadata (including page/source).
                 document.metadata = dict(document.metadata or {})
                 document.metadata["contract_id"] = contract_id
                 document.metadata["contract_filename"] = filename
                 document.metadata["retrieval_score"] = score_value
-
-                # Use the library filename as the authoritative citation name.
                 document.metadata["source"] = filename
 
                 ranked_results.append((score_value, document))

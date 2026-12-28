@@ -204,7 +204,6 @@ async def send_message(chat_id: str, payload: MessageCreate):
 
     database.save_message(chat_id, "assistant", response_text)
 
-    database.save_message(chat_id, "assistant", response_text)
 
     # Return the freshly saved messages so React can update without a refetch.
     messages = database.get_chat_messages(chat_id)
@@ -312,7 +311,7 @@ async def send_message_stream(chat_id: str, payload: MessageCreate):
 
                 valid = [
                     c for c in contracts
-                    if c.get("vectorstore_path") and Path(c["vectorstore_path"]).is_dir()
+                    if c.get("vectorstore_path") or c.get("file_hash")
                 ]
 
                 topk = await run_in_threadpool(
@@ -494,25 +493,7 @@ def dashboard_summary():
     ]
 
     # Payments with contract filename (same query as frontend.get_dashboard_payments)
-    with database.get_connection() as conn:
-        rows = conn.execute("""
-            SELECT
-                p.id,
-                p.contract_id,
-                c.filename,
-                p.description,
-                p.amount,
-                p.currency,
-                p.due_date,
-                p.status,
-                p.paid_at
-            FROM contract_payments AS p
-            JOIN contracts AS c ON c.id = p.contract_id
-            ORDER BY
-                CASE WHEN p.due_date IS NULL THEN 1 ELSE 0 END,
-                date(p.due_date) ASC
-        """).fetchall()
-    payments = [dict(row) for row in rows]
+    payments = database.get_dashboard_payments()
 
     # Counts
     new_contracts = database.get_new_contract_count(days=30)

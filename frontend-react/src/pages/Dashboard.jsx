@@ -29,9 +29,10 @@ export default function Dashboard({ onAskPactAI }) {
   const [uploadMessage, setUploadMessage] = useState(null);
   const [uploadError, setUploadError] = useState(null);
 
-  const fileInputRef = useRef(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState(null);
   const [deletingId, setDeletingId] = useState(null);
+
+  const fileInputRef = useRef(null);
 
   const refresh = () => {
     setLoading(true);
@@ -95,6 +96,24 @@ export default function Dashboard({ onAskPactAI }) {
       setUploading(false);
     }
   };
+
+  const handleDeleteContract = async (contractId) => {
+    console.log("[delete] start", contractId);
+    setDeletingId(contractId);
+    setUploadError(null);
+    try {
+      await apiDelete(`/contracts/${contractId}`);
+      console.log("[delete] success", contractId);
+      setConfirmDeleteId(null);
+      await refresh();
+    } catch (err) {
+      console.log("[delete] error", err.message);
+      setUploadError(`Delete failed: ${err.message}`);
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
   const handleDownloadContract = (contract) => {
     const baseUrl = import.meta.env.VITE_API_URL || "http://localhost:8000";
     const url = `${baseUrl}/contracts/${contract.id}/download`;
@@ -105,6 +124,7 @@ export default function Dashboard({ onAskPactAI }) {
     a.click();
     a.remove();
   };
+
   const handleQuickAsk = (e) => {
     e.preventDefault();
     const text = askText.trim();
@@ -159,8 +179,7 @@ export default function Dashboard({ onAskPactAI }) {
   return (
     <section className="dash-root">
       <div className="dash-toprow">
-        
-
+        <div />
         <form className="quick-ask" onSubmit={handleQuickAsk}>
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
             <circle cx="11" cy="11" r="8" />
@@ -176,7 +195,6 @@ export default function Dashboard({ onAskPactAI }) {
       </div>
 
       <div className="dash-grid dash-grid-2col">
-        {/* Left column: Total Contracts + Renewals & Expiry */}
         <div className="dash-col">
           <div className="glass-card total-card">
             <div className="card-head">
@@ -223,7 +241,6 @@ export default function Dashboard({ onAskPactAI }) {
           </div>
         </div>
 
-        {/* Right column: Payment Tracking */}
         <div className="glass-card payment-card">
           <div className="card-head">
             <span className="card-title">Payment Tracking</span>
@@ -274,7 +291,6 @@ export default function Dashboard({ onAskPactAI }) {
         </div>
       </div>
 
-      {/* Bottom panel: Upload + Search row, then All Contracts heading row, then table */}
       <div className="glass-card contracts-panel">
         <div className="contracts-toolbar">
           <input
@@ -316,7 +332,7 @@ export default function Dashboard({ onAskPactAI }) {
           <span className="card-pill">{visibleContracts.length} shown</span>
         </div>
 
-        <div className="pill-group">
+        <div className="pill-group" style={{ marginBottom: "8px" }}>
           {["All", "Ready", "Processing"].map((tab) => (
             <button
               key={tab}
@@ -328,7 +344,7 @@ export default function Dashboard({ onAskPactAI }) {
           ))}
         </div>
 
-                {visibleContracts.length ? (
+        {visibleContracts.length ? (
           <table className="pact-table">
             <thead>
               <tr>
@@ -337,18 +353,20 @@ export default function Dashboard({ onAskPactAI }) {
                 <th>Uploaded</th>
                 <th>Renewal</th>
                 <th>Expiry</th>
-                <th style={{ width: "48px" }}></th>
+                <th style={{ width: "100px" }}>Actions</th>
               </tr>
             </thead>
             <tbody>
               {visibleContracts.map((c) => (
-                <tr
-                  key={c.id}
-                  className="contract-row"
-                  onClick={() => handleDownloadContract(c)}
-                  title={`Click to download ${c.filename}`}
-                >
-                  <td>{c.filename || "Untitled"}</td>
+                <tr key={c.id}>
+                  <td
+                    className="contract-name-cell"
+                    style={{ cursor: "pointer" }}
+                    onClick={() => handleDownloadContract(c)}
+                    title={`Download ${c.filename || "contract PDF"}`}
+                  >
+                    {c.filename || "Untitled"}
+                  </td>
                   <td>
                     <span className={`status-dot ${c.status || "unknown"}`}>
                       {(c.status || "unknown")[0].toUpperCase() +
@@ -358,21 +376,29 @@ export default function Dashboard({ onAskPactAI }) {
                   <td>{formatDate(c.uploaded_at)}</td>
                   <td>{c.renewal_date || "—"}</td>
                   <td>{c.contract_end_date || "—"}</td>
-                  <td className="delete-cell" onClick={(e) => e.stopPropagation()}>
+                  <td className="delete-cell">
                     {confirmDeleteId === c.id ? (
                       <div className="delete-confirm">
                         <button
+                          type="button"
                           className="icon-btn danger"
                           disabled={deletingId === c.id}
-                          onClick={() => handleDeleteContract(c.id)}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleDeleteContract(c.id);
+                          }}
                           title="Confirm delete"
                         >
                           {deletingId === c.id ? "…" : "✓"}
                         </button>
                         <button
+                          type="button"
                           className="icon-btn"
                           disabled={deletingId === c.id}
-                          onClick={() => setConfirmDeleteId(null)}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setConfirmDeleteId(null);
+                          }}
                           title="Cancel"
                         >
                           ✕
@@ -380,8 +406,12 @@ export default function Dashboard({ onAskPactAI }) {
                       </div>
                     ) : (
                       <button
+                        type="button"
                         className="icon-btn trash-btn"
-                        onClick={() => setConfirmDeleteId(c.id)}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setConfirmDeleteId(c.id);
+                        }}
                         title="Delete contract"
                       >
                         <svg
@@ -411,7 +441,6 @@ export default function Dashboard({ onAskPactAI }) {
         )}
       </div>
 
-            {/* Floating aesthetic AI Orb */}
       <button
         className="ai-orb-fab"
         onClick={() => onAskPactAI && onAskPactAI("Summarize my contracts")}
