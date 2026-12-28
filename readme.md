@@ -444,7 +444,3 @@ Dashboard checks:
   reliably to `contract`.
 
 ---
-
-## License
-
-Internal / personal project --- see repository owner for usage terms.
