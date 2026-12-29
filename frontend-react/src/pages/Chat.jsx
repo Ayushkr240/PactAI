@@ -1,4 +1,3 @@
-
 import { useEffect, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import { apiGet, apiPost, apiPatch, apiDelete, apiUpload, apiStream } from "../api/client";
@@ -107,6 +106,13 @@ export default function Chat({ initialDraft, onDraftConsumed }) {
       renameInputRef.current.select();
     }
   }, [renamingId]);
+
+  // Auto-dismiss upload notice after 4 seconds
+  useEffect(() => {
+    if (!uploadNotice) return;
+    const t = setTimeout(() => setUploadNotice(null), 4000);
+    return () => clearTimeout(t);
+  }, [uploadNotice]);
 
   const handleSelectChat = (id) => {
     if (renamingId === id) return;
@@ -225,6 +231,7 @@ export default function Chat({ initialDraft, onDraftConsumed }) {
     setSending(true);
     setError(null);
     setDraft("");
+    setUploadNotice(null);
 
     const tempUserId = `temp-u-${Date.now()}`;
     const tempAssistantId = `temp-a-${Date.now() + 1}`;
@@ -456,9 +463,30 @@ export default function Chat({ initialDraft, onDraftConsumed }) {
                   ? "upload-success"
                   : "error"
               }
-              style={{ marginBottom: 10 }}
+              style={{
+                marginBottom: 10,
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                gap: 10,
+              }}
             >
-              {uploadNotice.text}
+              <span>{uploadNotice.text}</span>
+              <button
+                type="button"
+                onClick={() => setUploadNotice(null)}
+                style={{
+                  background: "transparent",
+                  border: "none",
+                  color: "inherit",
+                  cursor: "pointer",
+                  fontSize: "0.9rem",
+                  lineHeight: 1,
+                }}
+                title="Dismiss"
+              >
+                ✕
+              </button>
             </div>
           )}
 

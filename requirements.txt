@@ -24,3 +24,9 @@ langchain-qdrant>=0.2
 
 langchain-pinecone
 pinecone
+
+passlib[bcrypt]
+python-jose[cryptography]
+email-validator
+
+supabase

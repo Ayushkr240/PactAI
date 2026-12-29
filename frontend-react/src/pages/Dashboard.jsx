@@ -114,15 +114,29 @@ export default function Dashboard({ onAskPactAI }) {
     }
   };
 
-  const handleDownloadContract = (contract) => {
+  const handleDownloadContract = async (contract) => {
     const baseUrl = import.meta.env.VITE_API_URL || "http://localhost:8000";
-    const url = `${baseUrl}/contracts/${contract.id}/download`;
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = contract.filename || "contract.pdf";
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
+    const token = localStorage.getItem("pactai.token");
+    try {
+      const res = await fetch(`${baseUrl}/contracts/${contract.id}/download`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) {
+        setUploadError("Download failed.");
+        return;
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = contract.filename || "contract.pdf";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setUploadError(`Download failed: ${err.message}`);
+    }
   };
 
   const handleQuickAsk = (e) => {

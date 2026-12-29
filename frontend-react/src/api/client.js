@@ -1,7 +1,46 @@
 // Tiny fetch wrapper around the FastAPI backend.
 // Base URL comes from VITE_API_URL in .env.local.
+// Automatically attaches Authorization: Bearer <token> from localStorage.
 
 const BASE_URL = import.meta.env.VITE_API_URL || "http://localhost:8000";
+const TOKEN_KEY = "pactai.token";
+const USER_KEY = "pactai.user";
+
+export function getToken() {
+  return localStorage.getItem(TOKEN_KEY);
+}
+
+export function setAuth(token, user) {
+  if (token) localStorage.setItem(TOKEN_KEY, token);
+  if (user) localStorage.setItem(USER_KEY, JSON.stringify(user));
+}
+
+export function clearAuth() {
+  localStorage.removeItem(TOKEN_KEY);
+  localStorage.removeItem(USER_KEY);
+}
+
+export function getStoredUser() {
+  try {
+    const raw = localStorage.getItem(USER_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function authHeaders(extra = {}) {
+  const token = getToken();
+  const headers = { ...extra };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  return headers;
+}
+
+function handleUnauthorized() {
+  clearAuth();
+  // Let App know auth changed
+  window.dispatchEvent(new Event("pactai-auth-changed"));
+}
 
 async function parseResponse(res) {
   let data = null;
@@ -15,6 +54,9 @@ async function parseResponse(res) {
   }
 
   if (!res.ok) {
+    if (res.status === 401) {
+      handleUnauthorized();
+    }
     const detail =
       (data && typeof data === "object" && data.detail) ||
       (typeof data === "string" && data) ||
@@ -33,7 +75,7 @@ async function parseResponse(res) {
 export async function apiGet(path) {
   const res = await fetch(`${BASE_URL}${path}`, {
     method: "GET",
-    headers: { Accept: "application/json" },
+    headers: authHeaders({ Accept: "application/json" }),
   });
   return parseResponse(res);
 }
@@ -41,10 +83,10 @@ export async function apiGet(path) {
 export async function apiPost(path, body) {
   const res = await fetch(`${BASE_URL}${path}`, {
     method: "POST",
-    headers: {
+    headers: authHeaders({
       Accept: "application/json",
       "Content-Type": "application/json",
-    },
+    }),
     body: JSON.stringify(body ?? {}),
   });
   return parseResponse(res);
@@ -53,10 +95,10 @@ export async function apiPost(path, body) {
 export async function apiPatch(path, body) {
   const res = await fetch(`${BASE_URL}${path}`, {
     method: "PATCH",
-    headers: {
+    headers: authHeaders({
       Accept: "application/json",
       "Content-Type": "application/json",
-    },
+    }),
     body: JSON.stringify(body ?? {}),
   });
   return parseResponse(res);
@@ -65,7 +107,7 @@ export async function apiPatch(path, body) {
 export async function apiDelete(path) {
   const res = await fetch(`${BASE_URL}${path}`, {
     method: "DELETE",
-    headers: { Accept: "application/json" },
+    headers: authHeaders({ Accept: "application/json" }),
   });
   return parseResponse(res);
 }
@@ -75,8 +117,8 @@ export async function apiUpload(path, file) {
   form.append("file", file);
   const res = await fetch(`${BASE_URL}${path}`, {
     method: "POST",
-    headers: { Accept: "application/json" },
-    // Do NOT set Content-Type — the browser sets the multipart boundary.
+    headers: authHeaders({ Accept: "application/json" }),
+    // Do NOT set Content-Type — browser sets multipart boundary.
     body: form,
   });
   return parseResponse(res);
@@ -86,14 +128,15 @@ export async function apiStream(path, body, { onToken, onDone, onError } = {}) {
   try {
     const res = await fetch(`${BASE_URL}${path}`, {
       method: "POST",
-      headers: {
+      headers: authHeaders({
         Accept: "text/event-stream",
         "Content-Type": "application/json",
-      },
+      }),
       body: JSON.stringify(body ?? {}),
     });
 
     if (!res.ok) {
+      if (res.status === 401) handleUnauthorized();
       const errText = await res.text();
       let detail = errText;
       try {
@@ -114,7 +157,6 @@ export async function apiStream(path, body, { onToken, onDone, onError } = {}) {
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
 
-      // Split by double newline (SSE message boundary)
       const parts = buffer.split("\n\n");
       buffer = parts.pop() || "";
 

@@ -32,6 +32,7 @@ load_dotenv()
 
 class ChatState(MessagesState):
     chat_id: str | None
+    user_id: str | None
 
     query_type: str | None
     selected_contract_ids: list[str] | None
@@ -127,7 +128,7 @@ def misc_response_node(state: ChatState):
 
 def identify_contracts_node(state: ChatState):
     """
-    Ask Gemini which ready contracts are relevant.
+    Ask Gemini which ready contracts (owned by this user) are relevant.
 
     Empty list means 'use all ready contracts' (handled in select_indexes_node).
     """
@@ -139,40 +140,42 @@ def identify_contracts_node(state: ChatState):
     if not isinstance(latest, str):
         latest = str(latest)
 
-    contracts = get_all_contracts(status="ready")
+    user_id = state.get("user_id")
+    contracts = get_all_contracts(user_id, status="ready")
     selection = select_relevant_contracts(latest, contracts)
     return {"selected_contract_ids": selection.contract_ids}
 
 
 def select_indexes_node(state: ChatState):
     """
-    Resolve selected contract IDs to contract records with existing indexes.
+    Resolve selected contract IDs to contract records with Pinecone namespaces.
 
-    Empty selection → all ready contracts.
-    Contracts with missing vectorstore paths are dropped.
+    Empty selection → all ready contracts for this user.
+    Contracts with no namespace/hash are dropped.
     """
+    user_id = state.get("user_id")
     selected_ids = state.get("selected_contract_ids") or []
 
     if selected_ids:
         contracts = []
         for cid in selected_ids:
-            record = get_contract(cid)
+            record = get_contract(cid, user_id)
             if record and record.get("status") == "ready":
                 contracts.append(record)
         if not contracts:
-            contracts = get_all_contracts(status="ready")
+            contracts = get_all_contracts(user_id, status="ready")
     else:
-        contracts = get_all_contracts(status="ready")
+        contracts = get_all_contracts(user_id, status="ready")
 
     valid = []
     for c in contracts:
-        path = c.get("vectorstore_path")
-        if path and Path(path).is_dir():
+        namespace = c.get("vectorstore_path") or c.get("file_hash")
+        if namespace:
             valid.append(c)
         else:
             print(
                 f"[select_indexes] Skipping {c.get('filename')}: "
-                f"missing vectorstore path {path}"
+                "missing Pinecone namespace / file_hash"
             )
 
     return {"selected_contract_ids": [c["id"] for c in valid]}
@@ -203,8 +206,9 @@ def retrieve_and_filter_node(state: ChatState):
     if not isinstance(latest, str):
         latest = str(latest)
 
+    user_id = state.get("user_id")
     selected_ids = state.get("selected_contract_ids") or []
-    contracts = [get_contract(cid) for cid in selected_ids]
+    contracts = [get_contract(cid, user_id) for cid in selected_ids]
     contracts = [c for c in contracts if c]
 
     k = state.get("dynamic_k_per_contract") or 3
@@ -308,9 +312,9 @@ chatbot_graph = build_graph()
 # 7. RESPONSE FUNCTION
 # ==========================================
 
-def get_response(chat_history, chat_id=None):
+def get_response(chat_history, chat_id=None, user_id=None):
     """
-    Accept conversation history and an optional chat ID,
+    Accept conversation history, an optional chat ID, and the user ID,
     invoke LangGraph, and return the latest AI response.
     """
     messages = []
@@ -323,7 +327,8 @@ def get_response(chat_history, chat_id=None):
 
     result = chatbot_graph.invoke({
         "messages": messages,
-        "chat_id": chat_id
+        "chat_id": chat_id,
+        "user_id": user_id,
     })
 
     response = result["messages"][-1]

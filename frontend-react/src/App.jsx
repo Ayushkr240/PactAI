@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
-import { apiGet } from "./api/client";
+import { apiGet, getToken, getStoredUser, clearAuth } from "./api/client";
 import Dashboard from "./pages/Dashboard";
 import Chat from "./pages/Chat";
+import Login from "./pages/Login";
 import "./App.css";
 
 const NAV_ICONS = {
@@ -27,74 +28,71 @@ const NAV_ICONS = {
 };
 
 export default function App() {
-  const [health, setHealth] = useState({ state: "loading" });
+  const [user, setUser] = useState(getStoredUser());
+  const [authReady, setAuthReady] = useState(false);
   const [page, setPage] = useState("Dashboard");
   const [chatDraft, setChatDraft] = useState("");
 
+  // Verify stored token on mount
   useEffect(() => {
-    let cancelled = false;
-    apiGet("/health")
+    const token = getToken();
+    if (!token) {
+      setAuthReady(true);
+      return;
+    }
+    apiGet("/auth/me")
       .then((data) => {
-        if (!cancelled) setHealth({ state: "ok", data });
+        setUser(data.user);
       })
-      .catch((err) => {
-        if (!cancelled) setHealth({ state: "error", message: err.message });
-      });
-    return () => {
-      cancelled = true;
-    };
+      .catch(() => {
+        clearAuth();
+        setUser(null);
+      })
+      .finally(() => setAuthReady(true));
   }, []);
+
+  // Listen for 401 events from client.js
+  useEffect(() => {
+    const onAuthChanged = () => {
+      setUser(getStoredUser());
+    };
+    window.addEventListener("pactai-auth-changed", onAuthChanged);
+    return () => window.removeEventListener("pactai-auth-changed", onAuthChanged);
+  }, []);
+
+  const handleLogout = () => {
+    clearAuth();
+    setUser(null);
+    setPage("Dashboard");
+  };
 
   const handleAskPactAI = (text) => {
     setChatDraft(text || "");
     setPage("Chat");
   };
 
+  if (!authReady) {
+    return (
+      <div className="auth-screen">
+        <p className="empty">Loading…</p>
+      </div>
+    );
+  }
+
+  if (!user) {
+    return <Login onAuth={(u) => setUser(u)} />;
+  }
+
+  const displayName = user.name || user.email?.split("@")[0] || "User";
+  const initial = displayName.slice(0, 1).toUpperCase();
+
   return (
     <div className="pact-app">
-      {/* Top Navigation Bar — always expanded */}
       <header className="pact-topnav">
         <div className="topnav-left">
-                    <div className="pact-brand">
-            <span className="brand-icon">
-              <svg
-                width="18"
-                height="18"
-                viewBox="0 0 24 24"
-                fill="none"
-                xmlns="http://www.w3.org/2000/svg"
-              >
-                <defs>
-                  <linearGradient id="brand-leaf" x1="2" y1="2" x2="22" y2="22" gradientUnits="userSpaceOnUse">
-                    <stop stopColor="#a78bfa" />
-                    <stop offset="1" stopColor="#ec4899" />
-                  </linearGradient>
-                </defs>
-                <path
-                  d="M20.24 12.24a6 6 0 0 0-8.49-8.49L5 10.5V19h8.5l6.74-6.76Z"
-                  stroke="url(#brand-leaf)"
-                  strokeWidth="2"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  fill="rgba(139, 92, 246, 0.15)"
-                />
-                <path
-                  d="M16 8 2 22"
-                  stroke="url(#brand-leaf)"
-                  strokeWidth="2"
-                  strokeLinecap="round"
-                />
-                <path
-                  d="M17.5 15H9"
-                  stroke="url(#brand-leaf)"
-                  strokeWidth="2"
-                  strokeLinecap="round"
-                />
-              </svg>
-            </span>
-            <span className="brand-text">
-              Pact<span className="brand-accent">AI</span>
-            </span>
+          <div className="pact-brand">
+            <span className="brand-mark">🍃</span>
+            <span>PactAI</span>
           </div>
 
           <nav className="topnav-links">
@@ -117,19 +115,18 @@ export default function App() {
 
         <div className="topnav-right">
           <div className="pact-user-block">
-            <div className="pact-avatar">A</div>
+            <div className="pact-avatar">{initial}</div>
             <div className="pact-user-info">
-              <span className="pact-user-name">Ayush</span>
-              {health.state === "error" && (
-                <span className="pact-health error" title={health.message}>
-                  ● offline
-                </span>
-              )}
+              <span className="pact-user-name">{displayName}</span>
             </div>
           </div>
 
           <button className="topnav-icon-btn" title="Settings">
             {NAV_ICONS.Settings}
+          </button>
+
+          <button className="topnav-logout-btn" onClick={handleLogout} title="Log out">
+            Logout
           </button>
         </div>
       </header>

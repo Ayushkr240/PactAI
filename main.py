@@ -1,39 +1,40 @@
 """
 main.py
 
-FastAPI HTTP layer for PactAI.
+FastAPI HTTP layer for PactAI — multi-user auth (JWT).
 
 Thin wrapper around the existing Python engine:
 - backend.py  (LangGraph routed graph, get_response, generate_chat_title,
               extract_contract_details)
-- database.py (SQLite: chats, messages, contracts, payments)
-- uploads.py  (shared PDF upload pipeline)
+- database.py (Neon Postgres: users, chats, messages, contracts, payments)
+- uploads.py  (shared PDF upload pipeline, user-scoped)
+- auth.py     (password hashing, JWT, get_current_user)
 - rag/*       (loader, embeddings, retriever, classifier, prompts)
 
 Run with:
     uvicorn main:app --reload --port 8000
 """
 
+import json
 from pathlib import Path
 from datetime import date
-from fastapi.responses import StreamingResponse, FileResponse
-from fastapi import FastAPI, HTTPException, UploadFile, File, Form
+
+from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import StreamingResponse, FileResponse
 from pydantic import BaseModel
 
 import database
-from backend import get_response, generate_chat_title
+import auth
+from auth import get_current_user
+from backend import get_response, generate_chat_title, llm, MISC_RESPONSE_TEXT
 from uploads import process_uploaded_pdf
-import json
-
-from langchain_core.messages import HumanMessage, AIMessage
-from backend import llm, MISC_RESPONSE_TEXT
 from rag.classifier import classify_query, select_relevant_contracts, determine_top_k
 from rag.retriever import retrieve_from_contract_library, SIMILARITY_SCORE_THRESHOLD
 from rag.prompts import build_prompt
-from database import get_contract
-from pathlib import Path
+from langchain_core.messages import HumanMessage, AIMessage
+from supabase_storage import download_pdf
 
 # ==========================================
 # CONFIGURATION
@@ -49,7 +50,7 @@ CORS_ORIGINS = [
 # APP + CORS
 # ==========================================
 
-app = FastAPI(title="PactAI API", version="1.0.0")
+app = FastAPI(title="PactAI API", version="2.0.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -59,14 +60,23 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-
-# Ensure tables exist on startup (database.py also calls init_db() at import).
 database.init_db()
 
 
 # ==========================================
 # PYDANTIC MODELS
 # ==========================================
+
+class RegisterRequest(BaseModel):
+    email: str
+    password: str
+    name: str | None = None
+
+
+class LoginRequest(BaseModel):
+    email: str
+    password: str
+
 
 class ChatCreate(BaseModel):
     title: str = "New Chat"
@@ -78,6 +88,11 @@ class ChatRename(BaseModel):
 
 class MessageCreate(BaseModel):
     message: str
+
+
+# ==========================================
+# HELPERS
+# ==========================================
 
 def _normalize_response(response) -> str:
     """Collapse Gemini list-of-blocks content into a plain string."""
@@ -94,6 +109,15 @@ def _normalize_response(response) -> str:
         return "\n".join(text_parts)
     return str(response)
 
+
+def _user_public(user: dict) -> dict:
+    return {
+        "id": user["id"],
+        "email": user["email"],
+        "name": user.get("name") or user["email"].split("@")[0],
+    }
+
+
 # ==========================================
 # HEALTH
 # ==========================================
@@ -104,71 +128,113 @@ def health():
 
 
 # ==========================================
-# CHATS
+# AUTH
+# ==========================================
+
+@app.post("/auth/register")
+def register(payload: RegisterRequest):
+    email = (payload.email or "").strip().lower()
+    password = payload.password or ""
+    if not email or "@" not in email:
+        raise HTTPException(status_code=400, detail="Valid email is required.")
+    if len(password) < 6:
+        raise HTTPException(status_code=400, detail="Password must be at least 6 characters.")
+
+    if database.get_user_by_email(email):
+        raise HTTPException(status_code=409, detail="Email already registered.")
+
+    try:
+        password_hash = auth.hash_password(password)
+        user_id = database.create_user(email, password_hash, payload.name)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Registration failed: {exc}")
+
+    user = database.get_user(user_id)
+    token = auth.create_access_token(user_id)
+    return {"access_token": token, "token_type": "bearer", "user": _user_public(user)}
+
+
+@app.post("/auth/login")
+def login(payload: LoginRequest):
+    email = (payload.email or "").strip().lower()
+    password = payload.password or ""
+
+    user = database.get_user_by_email(email)
+    if not user or not auth.verify_password(password, user["password_hash"]):
+        raise HTTPException(status_code=401, detail="Invalid email or password.")
+
+    token = auth.create_access_token(user["id"])
+    return {"access_token": token, "token_type": "bearer", "user": _user_public(user)}
+
+
+@app.get("/auth/me")
+def me(user: dict = Depends(get_current_user)):
+    return {"user": _user_public(user)}
+
+
+# ==========================================
+# CHATS (user-scoped)
 # ==========================================
 
 @app.get("/chats")
-def list_chats():
-    return {"chats": database.get_all_chats()}
+def list_chats(user: dict = Depends(get_current_user)):
+    return {"chats": database.get_all_chats(user["id"])}
 
 
 @app.post("/chats")
-def create_chat(payload: ChatCreate):
-    chat_id = database.create_chat(payload.title or "New Chat")
-    chat = database.get_chat(chat_id)
+def create_chat(payload: ChatCreate, user: dict = Depends(get_current_user)):
+    chat_id = database.create_chat(user["id"], payload.title or "New Chat")
+    chat = database.get_chat(chat_id, user["id"])
     return {"chat": chat}
 
 
 @app.get("/chats/{chat_id}")
-def get_chat(chat_id: str):
-    chat = database.get_chat(chat_id)
+def get_chat(chat_id: str, user: dict = Depends(get_current_user)):
+    chat = database.get_chat(chat_id, user["id"])
     if not chat:
         raise HTTPException(status_code=404, detail="Chat not found.")
     return {"chat": chat}
 
 
 @app.patch("/chats/{chat_id}")
-def rename_chat(chat_id: str, payload: ChatRename):
+def rename_chat(chat_id: str, payload: ChatRename, user: dict = Depends(get_current_user)):
     new_title = (payload.title or "").strip()
     if not new_title:
         raise HTTPException(status_code=400, detail="Title cannot be empty.")
-    ok = database.rename_chat(chat_id, new_title)
+    ok = database.rename_chat(chat_id, user["id"], new_title)
     if not ok:
         raise HTTPException(status_code=404, detail="Chat not found.")
-    return {"chat": database.get_chat(chat_id)}
+    return {"chat": database.get_chat(chat_id, user["id"])}
 
 
 @app.delete("/chats/{chat_id}")
-def delete_chat(chat_id: str):
-    ok = database.delete_chat(chat_id)
+def delete_chat(chat_id: str, user: dict = Depends(get_current_user)):
+    ok = database.delete_chat(chat_id, user["id"])
     if not ok:
         raise HTTPException(status_code=404, detail="Chat not found.")
     return {"deleted": True}
 
 
 # ==========================================
-# MESSAGES
+# MESSAGES (user-scoped)
 # ==========================================
 
 @app.get("/chats/{chat_id}/messages")
-def list_messages(chat_id: str):
-    chat = database.get_chat(chat_id)
+def list_messages(chat_id: str, user: dict = Depends(get_current_user)):
+    chat = database.get_chat(chat_id, user["id"])
     if not chat:
         raise HTTPException(status_code=404, detail="Chat not found.")
-    return {"messages": database.get_chat_messages(chat_id)}
+    try:
+        msgs = database.get_chat_messages(chat_id, user["id"])
+    except PermissionError:
+        raise HTTPException(status_code=404, detail="Chat not found.")
+    return {"messages": msgs}
 
 
 @app.post("/chats/{chat_id}/messages")
-async def send_message(chat_id: str, payload: MessageCreate):
-    """
-    Save the user message, generate the assistant reply via the LangGraph
-    routed graph, save the reply, and return both.
-
-    Mirrors the Streamlit sequence exactly:
-      save user msg → maybe generate title → load full history →
-      get_response(history, chat_id) → save assistant msg.
-    """
-    chat = database.get_chat(chat_id)
+async def send_message(chat_id: str, payload: MessageCreate, user: dict = Depends(get_current_user)):
+    user_id = user["id"]
+    chat = database.get_chat(chat_id, user_id)
     if not chat:
         raise HTTPException(status_code=404, detail="Chat not found.")
 
@@ -176,24 +242,22 @@ async def send_message(chat_id: str, payload: MessageCreate):
     if not text:
         raise HTTPException(status_code=400, detail="Message cannot be empty.")
 
-    database.save_message(chat_id, "user", text)
+    database.save_message(chat_id, user_id, "user", text)
 
-    # Generate title on the first message of a "New Chat" (same as Streamlit).
     chat_title = chat["title"]
     if chat_title == "New Chat":
         try:
             new_title = await run_in_threadpool(generate_chat_title, text)
             if new_title:
-                database.rename_chat(chat_id, new_title)
+                database.rename_chat(chat_id, user_id, new_title)
                 chat_title = new_title
         except Exception:
-            # Title generation is best-effort; do not fail the message.
             pass
 
-    history = database.get_chat_messages(chat_id)
+    history = database.get_chat_messages(chat_id, user_id)
 
     try:
-        response_text = await run_in_threadpool(get_response, history, chat_id)
+        response_text = await run_in_threadpool(get_response, history, chat_id, user_id)
     except Exception as exc:
         raise HTTPException(
             status_code=500,
@@ -201,18 +265,10 @@ async def send_message(chat_id: str, payload: MessageCreate):
         )
 
     response_text = _normalize_response(response_text)
+    database.save_message(chat_id, user_id, "assistant", response_text)
 
-    database.save_message(chat_id, "assistant", response_text)
-
-
-    # Return the freshly saved messages so React can update without a refetch.
-    messages = database.get_chat_messages(chat_id)
-
-    # The last message is the assistant reply we just saved.
+    messages = database.get_chat_messages(chat_id, user_id)
     assistant_message = messages[-1] if messages else None
-
-    # Find the most recent user message before it. This does not rely on
-    # adjacency (earlier tests may have left assistant messages back-to-back).
     user_message = None
     for m in reversed(messages[:-1]):
         if m.get("role") == "user":
@@ -225,17 +281,16 @@ async def send_message(chat_id: str, payload: MessageCreate):
         "chat_title": chat_title,
     }
 
+
 @app.post("/chats/{chat_id}/messages/stream")
-async def send_message_stream(chat_id: str, payload: MessageCreate):
+async def send_message_stream(chat_id: str, payload: MessageCreate, user: dict = Depends(get_current_user)):
     """
     Stream the assistant reply token-by-token via Server-Sent Events (SSE).
 
-    Events emitted:
-      event: token   data: {"text": "..."}
-      event: done    data: {"user_message": {...}, "assistant_message": {...}, "chat_title": "..."}
-      event: error   data: {"detail": "..."}
+    Events: token, done, error.
     """
-    chat = database.get_chat(chat_id)
+    user_id = user["id"]
+    chat = database.get_chat(chat_id, user_id)
     if not chat:
         raise HTTPException(status_code=404, detail="Chat not found.")
 
@@ -243,21 +298,20 @@ async def send_message_stream(chat_id: str, payload: MessageCreate):
     if not text:
         raise HTTPException(status_code=400, detail="Message cannot be empty.")
 
-    database.save_message(chat_id, "user", text)
+    database.save_message(chat_id, user_id, "user", text)
 
     chat_title = chat["title"]
     if chat_title == "New Chat":
         try:
             new_title = await run_in_threadpool(generate_chat_title, text)
             if new_title:
-                database.rename_chat(chat_id, new_title)
+                database.rename_chat(chat_id, user_id, new_title)
                 chat_title = new_title
         except Exception:
             pass
 
-    history = database.get_chat_messages(chat_id)
+    history = database.get_chat_messages(chat_id, user_id)
 
-    # Build LangChain message list for normal_llm / classifier
     lc_messages = []
     for m in history:
         if m["role"] == "user":
@@ -268,7 +322,6 @@ async def send_message_stream(chat_id: str, payload: MessageCreate):
     async def event_generator():
         full_text = ""
         try:
-            # 1. Classify query
             classification = await run_in_threadpool(classify_query, text)
             qtype = classification.query_type
 
@@ -277,7 +330,6 @@ async def send_message_stream(chat_id: str, payload: MessageCreate):
                 yield f"event: token\ndata: {json.dumps({'text': full_text})}\n\n"
 
             elif qtype == "general":
-                # Stream normal LLM
                 async for chunk in llm.astream(lc_messages):
                     piece = chunk.content
                     if isinstance(piece, list):
@@ -291,8 +343,7 @@ async def send_message_stream(chat_id: str, payload: MessageCreate):
                         yield f"event: token\ndata: {json.dumps({'text': piece})}\n\n"
 
             else:
-                # contract branch: run selector + top-K + retrieval synchronously in threadpool
-                ready_contracts = database.get_all_contracts(status="ready")
+                ready_contracts = database.get_all_contracts(user_id, status="ready")
                 selection = await run_in_threadpool(
                     select_relevant_contracts, text, ready_contracts
                 )
@@ -301,7 +352,7 @@ async def send_message_stream(chat_id: str, payload: MessageCreate):
                 if selected_ids:
                     contracts = []
                     for cid in selected_ids:
-                        rec = get_contract(cid)
+                        rec = database.get_contract(cid, user_id)
                         if rec and rec.get("status") == "ready":
                             contracts.append(rec)
                     if not contracts:
@@ -314,9 +365,7 @@ async def send_message_stream(chat_id: str, payload: MessageCreate):
                     if c.get("vectorstore_path") or c.get("file_hash")
                 ]
 
-                topk = await run_in_threadpool(
-                    determine_top_k, text, len(valid)
-                )
+                topk = await run_in_threadpool(determine_top_k, text, len(valid))
                 k = topk.k_per_contract
 
                 docs = await run_in_threadpool(
@@ -328,7 +377,6 @@ async def send_message_stream(chat_id: str, payload: MessageCreate):
                     SIMILARITY_SCORE_THRESHOLD,
                 )
 
-                # build history (excluding latest user msg)
                 prev_history = []
                 for m in history[:-1]:
                     if m["role"] == "user":
@@ -354,12 +402,10 @@ async def send_message_stream(chat_id: str, payload: MessageCreate):
                         full_text += piece
                         yield f"event: token\ndata: {json.dumps({'text': piece})}\n\n"
 
-            # Normalize and save final assistant message
-            from main import _normalize_response
             clean_text = _normalize_response(full_text)
-            database.save_message(chat_id, "assistant", clean_text)
+            database.save_message(chat_id, user_id, "assistant", clean_text)
 
-            messages = database.get_chat_messages(chat_id)
+            messages = database.get_chat_messages(chat_id, user_id)
             assistant_message = messages[-1] if messages else None
             user_message = None
             for m in reversed(messages[:-1]):
@@ -385,52 +431,52 @@ async def send_message_stream(chat_id: str, payload: MessageCreate):
             "X-Accel-Buffering": "no",
         },
     )
+
+
 # ==========================================
-# CONTRACTS + UPLOAD
+# CONTRACTS (user-scoped)
 # ==========================================
 
 @app.get("/contracts")
-def list_contracts():
-    """
-    List contracts for the dashboard, excluding the known legacy
-    migration placeholder (failed records with no SHA-256 hash).
-    """
-    contracts = database.get_all_contracts()
+def list_contracts(user: dict = Depends(get_current_user)):
+    contracts = database.get_all_contracts(user["id"])
     visible = [
         c for c in contracts
         if not (c.get("status") == "failed" and not c.get("file_hash"))
     ]
     return {"contracts": visible}
 
+
 @app.get("/contracts/{contract_id}/download")
-def download_contract(contract_id: str):
-    """Download the original PDF file for a contract."""
-    contract = database.get_contract(contract_id)
+def download_contract(contract_id: str, user: dict = Depends(get_current_user)):
+    contract = database.get_contract(contract_id, user["id"])
     if not contract:
         raise HTTPException(status_code=404, detail="Contract not found.")
 
-    file_path = contract.get("file_path")
-    if not file_path or not Path(file_path).is_file():
-        raise HTTPException(status_code=404, detail="PDF file not found on disk.")
+    storage_key = contract.get("file_path")
+    if not storage_key:
+        raise HTTPException(status_code=404, detail="PDF key not found.")
 
-    filename = contract.get("filename") or Path(file_path).name
-    return FileResponse(
-        path=file_path,
+    try:
+        pdf_bytes = download_pdf(storage_key)
+    except Exception as exc:
+        raise HTTPException(status_code=404, detail=f"PDF not found in storage: {exc}")
+
+    from fastapi.responses import Response
+    filename = contract.get("filename") or "contract.pdf"
+    return Response(
+        content=pdf_bytes,
         media_type="application/pdf",
-        filename=filename,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
 
 @app.post("/contracts/upload")
 async def upload_contract(
     file: UploadFile = File(...),
     chat_id: str | None = Form(default=None),
+    user: dict = Depends(get_current_user),
 ):
-    """
-    Upload a PDF into the central contract library.
-
-    Wraps uploads.process_uploaded_pdf. Accepts an optional chat_id for the
-    legacy chat_documents association; React will normally omit it.
-    """
     if not file.filename:
         raise HTTPException(status_code=400, detail="No filename provided.")
 
@@ -441,18 +487,16 @@ async def upload_contract(
     try:
         result = await run_in_threadpool(
             process_uploaded_pdf,
+            user["id"],
             file.filename,
             data,
             chat_id,
         )
     except ValueError as exc:
-        # Bad input: empty, non-PDF, no extractable text.
         raise HTTPException(status_code=400, detail=str(exc))
     except FileNotFoundError as exc:
-        # Existing record but PDF/index missing on disk.
         raise HTTPException(status_code=409, detail=str(exc))
     except RuntimeError as exc:
-        # Duplicate-but-not-ready, or retrieval runtime errors.
         raise HTTPException(status_code=409, detail=str(exc))
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Upload failed: {exc}")
@@ -461,46 +505,38 @@ async def upload_contract(
 
 
 @app.delete("/contracts/{contract_id}")
-def delete_contract(contract_id: str):
-    """Delete a contract from the database and remove its stored PDF/index."""
-    contract = database.get_contract(contract_id)
+def delete_contract(contract_id: str, user: dict = Depends(get_current_user)):
+    contract = database.get_contract(contract_id, user["id"])
     if not contract:
         raise HTTPException(status_code=404, detail="Contract not found.")
 
-    ok = database.delete_contract(contract_id)
+    ok = database.delete_contract(contract_id, user["id"])
     if not ok:
         raise HTTPException(status_code=500, detail="Failed to delete contract.")
 
     return {"deleted": True, "contract_id": contract_id}
+
+
 # ==========================================
-# DASHBOARD SUMMARY
+# DASHBOARD SUMMARY (user-scoped)
 # ==========================================
 
 @app.get("/dashboard/summary")
-def dashboard_summary():
-    """
-    Bundled dashboard payload so the React dashboard needs a single request.
+def dashboard_summary(user: dict = Depends(get_current_user)):
+    user_id = user["id"]
 
-    Reuses the same logic as the Streamlit dashboard: contracts list,
-    payments with contract filenames, four counts, and the renewals/expiry
-    rows.
-    """
-    # Contracts (excluding the legacy placeholder)
-    all_contracts = database.get_all_contracts()
+    all_contracts = database.get_all_contracts(user_id)
     contracts = [
         c for c in all_contracts
         if not (c.get("status") == "failed" and not c.get("file_hash"))
     ]
 
-    # Payments with contract filename (same query as frontend.get_dashboard_payments)
-    payments = database.get_dashboard_payments()
+    payments = database.get_dashboard_payments(user_id)
 
-    # Counts
-    new_contracts = database.get_new_contract_count(days=30)
-    upcoming_renewals = database.get_upcoming_renewal_count(days=30)
-    payment_due_contracts = database.get_payment_due_contract_count()
+    new_contracts = database.get_new_contract_count(user_id, days=30)
+    upcoming_renewals = database.get_upcoming_renewal_count(user_id, days=30)
+    payment_due_contracts = database.get_payment_due_contract_count(user_id)
 
-    # "Contract due in 30 days" loop (same as Streamlit dashboard)
     today = date.today()
     contract_due_count = 0
     for contract in contracts:
@@ -513,7 +549,6 @@ def dashboard_summary():
             except ValueError:
                 pass
 
-    # Renewal/expiry rows (same filter as Streamlit)
     date_rows = [
         {
             "contract": c.get("filename") or "Untitled",
