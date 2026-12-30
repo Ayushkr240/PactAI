@@ -14,11 +14,11 @@ langgraph==1.1.2
 langgraph-checkpoint==4.1.1
 langgraph-checkpoint-sqlite==3.1.0
 
-pinecone
-langchain-pinecone
+pinecone==8.1.2
+langchain-pinecone==0.3.0
 pypdf==6.9.2
-psycopg[binary]>=3.2
-passlib[bcrypt]
-python-jose[cryptography]
-email-validator
-supabase
+psycopg[binary]==3.3.11
+passlib[bcrypt]==1.9.6
+python-jose[cryptography]==3.5.0
+email-validator==2.4.0
+supabase==2.34.3
