@@ -1,26 +1,32 @@
 # PactAI — AI Contract Analysis & Chat
 
-PactAI is an AI-powered contract analysis assistant. Users create an account, upload PDF contracts, ask questions about clauses, parties, payment terms, dates, or obligations, and receive evidence-grounded answers with contract filenames and page references. Every user has a private Dashboard, private Contract Library, and private Chats. You can compare multiple contracts and track renewals, expiries, and payment milestones from your workspace.
+PactAI is an AI-powered contract analysis assistant. Users create an account, upload PDF contracts, ask questions about clauses, parties, payment terms, dates, or obligations, and receive evidence-grounded answers with contract filenames and page references. Every user has a private Dashboard, private Contract Library, and private Chats.
+
+---
 
 ## Features
 
-* **Multi-User Authentication** — email + password registration and login with bcrypt password hashing and JWT bearer tokens (`Authorization: Bearer <token>`). Every user has isolated data.
-* **Private Contract Library** — upload PDFs once; every chat for that user can search across their uploaded contracts. Another user cannot see, query, download, or delete them.
-* **Evidence-grounded RAG** — answers are generated only from retrieved contract chunks, citing filename and page.
-* **Three-branch intelligent routing** — automatically routes messages into chit-chat (`none`), general legal/contract knowledge (`general`), or contract-specific retrieval (`contract`).
-* **Dynamic Top-K Retrieval** — an LLM decides how many chunks to fetch per contract (2–5) based on the question.
-* **Token-by-token streaming** — assistant answers stream in real time via Server-Sent Events (SSE), authenticated with the Bearer token.
-* **Contract Dashboard** — view total contracts, renewals & expiry dates, payment milestones, and upload/download/delete contracts.
-* **Chat Management** — create, rename, delete chats; persistent conversation history stored per user.
-* **PDF upload from Dashboard or Chat** — attach a PDF directly in chat or via the dashboard.
-* **Dark glassmorphic UI** — modern Vite + React frontend with a purple/pink aesthetic and a custom leaf/feather brand icon.
+- **Multi-User Authentication** — email + password registration and login with bcrypt hashing and JWT bearer tokens. Every user has isolated data.
+- **Private Contract Library** — upload PDFs; each user can only see, query, download, and delete their own contracts.
+- **Evidence-grounded RAG** — answers generated only from retrieved contract chunks, citing filename and page.
+- **Three-branch intelligent routing** — `none` (chit-chat), `general` (legal/contract knowledge), `contract` (retrieval).
+- **Dynamic Top-K Retrieval** — LLM decides chunks per contract (2–5).
+- **Token-by-token streaming** — assistant answers stream via SSE, authenticated with the Bearer token.
+- **Contract Dashboard** — total contracts, renewals & expiry, payment milestones, upload/download/delete.
+- **Chat Management** — create, rename, delete chats; persistent history per user.
+- **PDF upload from Dashboard or Chat** — attach PDFs in either place.
+- **Dark glassmorphic UI** — Vite + React frontend, purple/pink theme, custom leaf brand icon.
+
+---
 
 ## Tech Stack
 
 | Layer | Technology |
-| ----- | ----- |
+|---|---|
 | **Frontend** | Vite + React (JavaScript), ReactMarkdown |
+| **Frontend Host** | Vercel |
 | **Backend API** | FastAPI + Uvicorn |
+| **Backend Host** | Render |
 | **Authentication** | Email + password (passlib bcrypt), JWT (python-jose, HS256) |
 | **Orchestration** | LangGraph (routed state graph) |
 | **Chat LLM** | Google Gemini `gemini-3.1-flash-lite` |
@@ -29,9 +35,45 @@ PactAI is an AI-powered contract analysis assistant. Users create an account, up
 | **Embeddings** | Google `models/gemini-embedding-001` (768 dimensions) |
 | **Vector Store** | Pinecone Starter (index `pactai-contracts`, 768-dim, cosine) |
 | **Relational Database** | Neon Postgres (`DATABASE_URL`) |
+| **PDF Storage** | Supabase Storage (bucket `contracts`) |
 | **PDF Loading** | PyPDFLoader + RecursiveCharacterTextSplitter (chunk 1200, overlap 250) |
 
-# 1. PactAI — High-Level System Architecture
+---
+
+## Deployment Architecture
+
+```mermaid
+flowchart TD
+    U["User Browser"]
+    V["Vercel Frontend<br/>https://pactai.vercel.app"]
+    R["Render Backend<br/>https://pactai-api.onrender.com"]
+    N[("Neon Postgres<br/>users · chats · messages<br/>contracts · payments")]
+    P[("Pinecone Starter<br/>index: pactai-contracts<br/>namespace: user_id_file_hash")]
+    S[("Supabase Storage<br/>bucket: contracts<br/>key: user_id/file_hash/filename")]
+
+    U -->|HTTPS| V
+    V -->|"HTTPS + Bearer JWT<br/>/auth, /chats, /contracts, /dashboard"| R
+    R --> N
+    R --> P
+    R --> S
+```
+
+- **Frontend (Vercel):** serves the React build; `VITE_API_URL` points to the Render backend.
+- **Backend (Render):** runs `uvicorn main:app --host 0.0.0.0 --port $PORT` with Python 3.11.7 set via `PYTHON_VERSION`.
+- **Neon Postgres:** stores users, chats, messages, contracts, and contract_payments.
+- **Pinecone Starter:** stores embeddings under user-scoped namespaces (`<user_id>_<file_hash>`).
+- **Supabase Storage:** stores uploaded PDFs under `<user_id>/<file_hash>/<filename>` in the private `contracts` bucket.
+- **Auth:** JWT issued by `/auth/login` / `/auth/register`, sent as `Authorization: Bearer <token>` on every request (including SSE streaming and file upload/download).
+
+### Free-tier notes
+
+- Render free Web Services **spin down after inactivity**; the first request after sleep may take ~50–60 seconds. Subsequent requests are fast.
+- Vercel's **frontend does not sleep**.
+- `CORS_ORIGINS` in `main.py` must include the exact Vercel URL (no trailing slash).
+
+---
+
+## 1. High-Level System Architecture
 
 ```mermaid
 flowchart TD
@@ -45,19 +87,19 @@ flowchart TD
 
     D["Chat & RAG Orchestration<br/>backend.py + LangGraph<br/><br/>Query routing • Contract selection<br/>Retrieval • Answer generation<br/>user_id in ChatState"]
 
-    E["Local PDF Storage<br/>contract_library/contracts/{hash}/"]
+    S[("Supabase Storage<br/>bucket: contracts<br/>key: user_id/file_hash/filename")]
 
-    F[("Pinecone<br/>Index: pactai-contracts<br/>Namespace: {user_id}_{file_hash}<br/>768 dimensions • Cosine")]
+    F[("Pinecone<br/>Index: pactai-contracts<br/>Namespace: user_id_file_hash<br/>768 dimensions • Cosine")]
 
     G[("Neon PostgreSQL<br/>users • chats • messages<br/>contracts • contract_payments")]
 
-    A <-->|"HTTP / JSON / SSE<br/>Authorization: Bearer <token>"| B
+    A <-->|"HTTP / JSON / SSE<br/>Authorization: Bearer token"| B
     B <-->|"verify token"| AU
     B -->|"PDF upload"| C
     B -->|"Chat requests"| D
 
     AU <-->|"lookup user"| G
-    C -->|"Save uploaded PDF"| E
+    C -->|"Save uploaded PDF"| S
     C -->|"Store user-scoped vectors"| F
     C -->|"Save contract and payment data"| G
 
@@ -65,26 +107,7 @@ flowchart TD
     D -->|"Retrieve user-scoped contract chunks"| F
 ```
 
-## Main Components
-
-| Component | Responsibility |
-| ----- | ----- |
-| **React Frontend** | Login/register screen, Dashboard, contract management, chat interface, token storage |
-| **FastAPI (`main.py`)** | Auth endpoints, protected API endpoints, SSE streaming |
-| **`auth.py`** | Password hashing, JWT creation/verification, `get_current_user` dependency |
-| **`uploads.py`** | User-scoped PDF ingestion, duplicate detection, embedding, Pinecone indexing |
-| **`backend.py` + LangGraph** | Query routing, RAG workflow, response generation (`user_id` in state) |
-| **Local Storage** | Stores uploaded contract PDFs |
-| **Pinecone** | Stores and retrieves contract embeddings, isolated per user namespace |
-| **Neon PostgreSQL** | Stores users, chats, messages, contracts, payment records |
-
-## Main API Groups
-
-* **Health:** `/health`
-* **Auth:** `/auth/register`, `/auth/login`, `/auth/me` *(public + protected)*
-* **Chats:** `/chats`, `/chats/{id}`, `/chats/{id}/messages`, `/chats/{id}/messages/stream` *(protected)*
-* **Contracts:** `/contracts`, `/contracts/upload`, `/contracts/{id}/download`, `/contracts/{id}` *(protected)*
-* **Dashboard:** `/dashboard/summary` *(protected)*
+---
 
 ## 2. Authentication & Multi-User Isolation
 
@@ -113,15 +136,16 @@ flowchart TD
     O -- Yes --> Q[Route runs scoped to user_id]
 ```
 
-**Isolation guarantees:**
-
 | Resource | Isolation mechanism |
-| ----- | ----- |
+|---|---|
 | Chats & messages | `chats.user_id` FK; every query filters by `user_id` |
 | Contracts & payments | `contracts.user_id` FK; unique `(user_id, file_hash)` |
 | Pinecone vectors | Namespace `<user_id>_<file_hash>` per contract |
+| Supabase PDFs | Key `<user_id>/<file_hash>/<filename>` |
 | Downloads / deletes | Ownership checked before serving or deleting |
 | Unauthenticated access | Any protected route returns `401` |
+
+---
 
 ## 3. PDF Ingestion Pipeline (User-Scoped)
 
@@ -134,9 +158,9 @@ flowchart TD
     E --> F{Contract already exists for this user?}
 
     F -- Yes --> G[Verify status ready and reuse namespace]
-    F -- No --> H[Save PDF locally]
+    F -- No --> H[Upload PDF to Supabase Storage]
     H --> I[Create Neon contract row with user_id]
-    I --> J["Load and split PDF<br/>Chunk: 1200 | Overlap: 250"]
+    I --> J["Temp file: load and split PDF<br/>Chunk: 1200 | Overlap: 250"]
     J --> K[Generate Gemini embeddings 768-dim]
     K --> L[Upsert to Pinecone<br/>Namespace: user_id_file_hash]
     L --> M[Extract dates, renewals, payments]
@@ -147,7 +171,7 @@ flowchart TD
     O --> P
 ```
 
-**Output:** `document_id`, `filename`, `chunks_count`, `duplicate`, `extraction_error`.
+---
 
 ## 4. LangGraph Routing & RAG — Non-Streaming
 
@@ -175,6 +199,8 @@ flowchart TD
     O --> P[Return chat response]
 ```
 
+---
+
 ## 5. Streaming Path — Server-Sent Events (SSE)
 
 ```mermaid
@@ -199,6 +225,8 @@ flowchart TD
     N --> O[Emit SSE done event]
 ```
 
+---
+
 ## 6. Retrieval & Ranking
 
 ```mermaid
@@ -217,78 +245,44 @@ flowchart TD
 **Retrieval settings**
 
 | Setting | Value |
-| ----- | ----- |
+|---|---|
 | Dynamic Top-K per contract | 2–5 |
 | Relevance threshold | 0.78 |
 | Maximum final chunks | 6 |
 | Vector database | Pinecone Starter |
 | Namespace format | `<user_id>_<file_hash>` |
 
-## Project Structure
-
-```text
-PactAI/
-├── main.py                  # FastAPI app, auth + protected endpoints, SSE streaming
-├── auth.py                  # Password hashing, JWT, get_current_user dependency
-├── backend.py               # LangGraph graph (user_id in state), LLMs, extraction
-├── database.py              # Neon Postgres data access (users, chats, messages, contracts, payments)
-├── uploads.py               # User-scoped PDF ingestion pipeline
-├── requirements.txt         # Python dependencies
-├── .env.example             # Environment variable template
-├── memory.md                # Internal project memory & architecture notes
-├── rag/
-│   ├── loader.py            # PyPDFLoader + RecursiveCharacterTextSplitter
-│   ├── embeddings.py        # Gemini embeddings + Pinecone upsert/load
-│   ├── retriever.py         # Cross-contract retrieval + threshold 0.78
-│   ├── classifier.py        # Query classification, contract selection, dynamic top-K
-│   └── prompts.py           # SYSTEM_PROMPT, build_prompt, formatting
-├── contract_library/
-│   └── contracts/<hash>/    # Local uploaded PDFs
-└── frontend-react/
-    ├── .env.local           # VITE_API_URL=http://localhost:8000
-    ├── index.html           # Title PactAI + leaf favicon
-    └── src/
-        ├── api/client.js    # Fetch wrapper + Bearer token + 401 handling + SSE
-        ├── pages/
-        │   ├── Login.jsx    # Login / Register form
-        │   ├── Dashboard.jsx # Cards, tables, upload/download/delete, quick-ask, AI orb
-        │   └── Chat.jsx     # Conversations, streaming messages, markdown, PDF attach
-        ├── App.jsx          # Auth gate, top navbar, routing, logout
-        └── App.css          # Dark glassmorphic theme + auth styles
-```
+---
 
 ## Environment Variables
 
-Create `.env` in the project root with:
+### Backend (Render → Environment)
 
-```env
-# AI model keys
-GOOGLE_API_KEY=your_google_api_key_here
-GROQ_API_KEY=your_groq_api_key_here
+| Key | Purpose |
+|---|---|
+| `GOOGLE_API_KEY` | Gemini chat + embeddings |
+| `GROQ_API_KEY` | Classifier / title LLM |
+| `DATABASE_URL` | Neon Postgres pooled connection |
+| `PINECONE_API_KEY` | Pinecone Starter |
+| `JWT_SECRET` | JWT signing secret (long random string) |
+| `JWT_ALGORITHM` | `HS256` |
+| `JWT_EXPIRE_MINUTES` | `10080` (7 days) |
+| `SUPABASE_URL` | Supabase Project URL |
+| `SUPABASE_SERVICE_KEY` | Supabase service role / secret key |
+| `SUPABASE_BUCKET` | `contracts` |
+| `PYTHON_VERSION` | `3.11.7` (required — `langchain-pinecone==0.3.0` does not support Python 3.14) |
 
-# Neon Postgres
-DATABASE_URL=postgresql://user:password@host-pooler.region.aws.neon.tech/dbname?sslmode=require
+### Frontend (Vercel → Environment)
 
-# Pinecone Starter
-PINECONE_API_KEY=your_pinecone_api_key_here
+| Key | Value |
+|---|---|
+| `VITE_API_URL` | `https://pactai-api.onrender.com` |
 
-# JWT Auth
-JWT_SECRET=your_random_long_secret_here
-JWT_ALGORITHM=HS256
-JWT_EXPIRE_MINUTES=10080
-```
+---
 
-For the frontend, create `frontend-react/.env.local` with:
+## Local Development
 
-```env
-VITE_API_URL=http://localhost:8000
-```
-
-## How to Run
-
-You need **two terminals** running at the same time.
-
-### Terminal 1 — FastAPI Backend
+### Terminal 1 — FastAPI
 
 ```powershell
 cd E:\PROJECTS\ContractGaurd
@@ -297,7 +291,7 @@ pip install -r requirements.txt
 uvicorn main:app --reload --port 8000
 ```
 
-### Terminal 2 — React Frontend
+### Terminal 2 — React
 
 ```powershell
 cd E:\PROJECTS\ContractGaurd\frontend-react
@@ -307,87 +301,92 @@ npm run dev
 
 Open `http://localhost:5173`. API docs at `http://localhost:8000/docs`.
 
+---
+
 ## API Endpoints
 
-### Auth (public)
+### Auth (public except `/auth/me`)
 
 | Method | Path | Description |
-| ----- | ----- | ----- |
-| POST | `/auth/register` | Create account → returns `access_token` + `user` |
-| POST | `/auth/login` | Login → returns `access_token` + `user` |
-| GET | `/auth/me` | Get current user *(requires token)* |
-
-### Health (public)
-
-| Method | Path | Description |
-| ----- | ----- | ----- |
+|---|---|---|
+| POST | `/auth/register` | Create account → `access_token` + `user` |
+| POST | `/auth/login` | Login → `access_token` + `user` |
+| GET | `/auth/me` | Current user *(requires token)* |
 | GET | `/health` | Health check |
 
-### Protected routes *(require `Authorization: Bearer <token>`)*
+### Protected *(require `Authorization: Bearer <token>`)*
 
 | Method | Path | Description |
-| ----- | ----- | ----- |
+|---|---|---|
 | GET | `/chats` | List current user's chats |
-| POST | `/chats` | Create chat for current user |
-| GET | `/chats/{chat_id}` | Get one chat (owned by user) |
+| POST | `/chats` | Create chat |
+| GET | `/chats/{chat_id}` | Get one chat |
 | PATCH | `/chats/{chat_id}` | Rename chat |
 | DELETE | `/chats/{chat_id}` | Delete chat + messages |
 | GET | `/chats/{chat_id}/messages` | Message history |
 | POST | `/chats/{chat_id}/messages` | Send message (non-streaming) |
 | POST | `/chats/{chat_id}/messages/stream` | Send message (SSE streaming) |
 | GET | `/contracts` | List current user's contracts |
-| POST | `/contracts/upload` | Upload a PDF for current user |
-| GET | `/contracts/{contract_id}/download` | Download a contract PDF |
-| DELETE | `/contracts/{contract_id}` | Delete contract (Neon + Pinecone namespace + local PDF) |
-| GET | `/dashboard/summary` | Current user's dashboard payload |
+| POST | `/contracts/upload` | Upload a PDF |
+| GET | `/contracts/{contract_id}/download` | Download PDF from Supabase |
+| DELETE | `/contracts/{contract_id}` | Delete contract (Neon + Pinecone + Supabase) |
+| GET | `/dashboard/summary` | Dashboard payload |
+
+---
 
 ## Configuration & Thresholds
 
 | Setting | Value | Notes |
-| ----- | ----- | ----- |
+|---|---|---|
 | `MAX_TOTAL_CHUNKS` | `6` | Total chunks returned across all contracts |
 | `MIN_K_PER_CONTRACT` | `2` | Dynamic top-K lower bound |
 | `MAX_K_PER_CONTRACT` | `5` | Dynamic top-K upper bound |
-| `SIMILARITY_SCORE_THRESHOLD` | `0.78` | Pinecone cosine threshold (relevant \~0.82, irrelevant \~0.76) |
+| `SIMILARITY_SCORE_THRESHOLD` | `0.78` | Pinecone cosine threshold (relevant ~0.82, irrelevant ~0.76) |
 | Chunk size / overlap | `1200` / `250` | RecursiveCharacterTextSplitter |
 | Embedding dimension | `768` | `gemini-embedding-001` with `output_dimensionality=768` |
 | Pinecone index | `pactai-contracts` | 768-dim, cosine, AWS `us-east-1` |
 | Pinecone namespace | `<user_id>_<file_hash>` | One namespace per user-contract pair |
-| JWT expiry | `10080` min (7 days) | Configurable via `JWT_EXPIRE_MINUTES` |
+| JWT expiry | `10080` min (7 days) | `JWT_EXPIRE_MINUTES` |
+
+---
 
 ## Testing Checklist
 
-### Routing branches (after login)
+### Deployed app smoke test
+
+1. Open the Vercel URL → Login screen appears.
+2. Register a fresh user → Dashboard loads, name in top-right.
+3. Upload a PDF → green notice, Total Contracts increments, payments/renewals appear.
+4. Chat → create chat → `Who are the parties in <file>?` → streamed grounded answer with citations.
+5. Click filename → PDF downloads (from Supabase).
+6. Delete contract → removed from Dashboard, Neon, Pinecone, Supabase.
+7. Logout → Login again → data persists.
+
+### Auth & isolation
+
+- `GET /chats` without token → `401`.
+- Register User A → upload → create chat.
+- Register User B → B's Dashboard empty, B's `/chats` empty.
+- B cannot access A's chat or contract → `404`.
+- A's Pinecone namespace starts with `<A_user_id>_`.
+- A's Supabase objects start with `<A_user_id>/`.
+
+### Routing branches
 
 | Prompt | Expected branch | Expected behavior |
-| ----- | ----- | ----- |
+|---|---|---|
 | `Tell me a joke` | `none` | Fixed miscellaneous message, instant |
 | `What is consideration in contract law?` | `general` | General legal explanation, no citations |
 | `Who are the parties in pact 2.pdf?` | `contract` | Grounded answer citing pact 2.pdf page 1, streamed |
-| `Compare payment terms in pact 2.pdf and pact 3.pdf.` | `contract` | Grounded comparison citing both files/pages, streamed |
+| `Compare payment terms in pact 2.pdf and pact 3.pdf.` | `contract` | Grounded comparison citing both, streamed |
 
-### Auth & isolation checks
-
-* `GET /chats` without token → `401`.
-* Register User A → upload PDF → create chat.
-* Register User B → B's Dashboard empty, B's `/chats` empty.
-* B cannot `GET /chats/{A_chat}/messages`, `DELETE /contracts/{A_id}`, or download A's PDF → `404`.
-* User A's Pinecone namespace starts with `<A_user_id>_`.
-* Logout → back to Login screen; login again → data persists.
-
-### Dashboard checks
-
-* Upload duplicate PDF → "already exists" notice, counts unchanged.
-* Upload new PDF → chunks indexed, contract appears at top of All Contracts.
-* Click contract filename → token-authenticated blob download works.
-* Hover filename → purple glow.
-* Trash → confirm `✓` → contract deleted from Neon + user's Pinecone namespace + local PDF.
-* Payment Tracking / Renewals & Expiry / Total Contracts reflect live user-scoped Neon data.
+---
 
 ## Known Notes & Limitations
 
-* **Token storage** — JWT is stored in `localStorage` (`pactai.token`) for simplicity. For production hardening, consider HttpOnly cookies.
-* **Generic legal disclaimer** — Gemini appends a short disclaimer to legal/contract answers. Can be softened in `rag/prompts.py` (`SYSTEM_PROMPT` rule 10) if undesired.
-* **Classifier boundary** — queries referring to a contract without `.pdf` (e.g., "car contract") may occasionally be classified as `general`; mentioning the filename or adding `.pdf` routes reliably to `contract`.
-* **Pinecone namespace delete** — deleting a contract deletes the user-scoped namespace (`delete_all=True` on that namespace). Shared index remains intact for other users.
-* **CORS** — currently allows `http://localhost:5173` and `http://127.0.0.1:5173`; update `CORS_ORIGINS` in `main.py` when deploying.
+- **Token storage** — JWT is stored in `localStorage` (`pactai.token`) for simplicity. For production hardening, consider HttpOnly cookies.
+- **Render cold start** — free tier spins down after 15 min inactivity; first request may take ~50–60s.
+- **CORS** — `CORS_ORIGINS` in `main.py` must list the exact Vercel URL (no trailing slash).
+- **Python version on Render** — must be set via `PYTHON_VERSION=3.11.7` environment variable; `langchain-pinecone==0.3.0` requires Python `<3.14`. `runtime.txt` is ignored by Render; `.python-version` or the env var works.
+- **Generic legal disclaimer** — Gemini appends a short disclaimer to legal/contract answers; can be softened in `rag/prompts.py`.
+- **Classifier boundary** — queries referring to a contract without `.pdf` may occasionally be classified as `general`; mentioning the filename routes reliably to `contract`.
