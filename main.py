@@ -41,8 +41,9 @@ from supabase_storage import download_pdf
 # ==========================================
 
 CORS_ORIGINS = [
-    "http://localhost:5173",   # Vite dev server
+    "http://localhost:5173",
     "http://127.0.0.1:5173",
+    "https://pact-ai-chi.vercel.app/",   # ← your actual Vercel URL
 ]
 
 
